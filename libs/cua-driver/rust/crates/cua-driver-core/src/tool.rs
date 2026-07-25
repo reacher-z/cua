@@ -630,6 +630,16 @@ impl ToolRegistry {
             crate::session::touch_session(session);
         }
 
+        if let Err(error) = crate::workspace::validate_operation_target(resolved_name, &args).await
+        {
+            let mut result = ToolResult::error(error.to_string()).with_structured(serde_json::json!({
+                "code": error.code(),
+                "workspace_id": crate::workspace::resolve_workspace_id(&args).ok().flatten(),
+            }));
+            restore_public_runtime_result(&mut result, &runtime_prefix);
+            return result;
+        }
+
         // Reject modality violations before reserving a recording turn. A
         // rejected action has no before/after evidence and must not leave a
         // pending recorder entry behind.

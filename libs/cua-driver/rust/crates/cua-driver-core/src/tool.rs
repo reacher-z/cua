@@ -372,11 +372,54 @@ impl Drop for RuntimeCleanup {
     }
 }
 
+/// Tools in this set can route through a workspace-bound window reference.
+/// Keeping the declaration beside the capability map makes workspace behavior
+/// part of the public tool contract instead of an interceptor-side name list.
+pub fn workspace_targeted(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "get_window_state"
+            | "get_accessibility_tree"
+            | "zoom"
+            | "click"
+            | "double_click"
+            | "right_click"
+            | "drag"
+            | "mouse_drag"
+            | "scroll"
+            | "type_text"
+            | "press_key"
+            | "hotkey"
+            | "set_value"
+    )
+}
+
+fn add_workspace_target_schema(schema: &mut Value) {
+    let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
+        return;
+    };
+    properties.entry("workspace_id").or_insert_with(|| {
+        serde_json::json!({
+            "type": "string",
+            "description": "Explicit workspace. It must match the session binding when both are supplied."
+        })
+    });
+    properties.entry("workspace_ref").or_insert_with(|| {
+        serde_json::json!({
+            "type": "string",
+            "description": "Workspace-bound window reference returned by get_workspace_state. Required when workspace_id or a workspace-bound session is used."
+        })
+    });
+}
+
 /// Thread-safe collection of all registered tools.
 pub struct ToolRegistry {
     tools: HashMap<String, Box<dyn Tool>>,
+    definitions: HashMap<String, ToolDef>,
     /// Ordered list of tool names for `tools/list`.
     order: Vec<String>,
+    /// Workspace state belongs to this host, never to the process.
+    workspace_manager: Option<Arc<crate::workspace::WorkspaceManager>>,
     /// Shared recording session — auto-records each non-read-only tool call.
     pub recording: Arc<RecordingSession>,
     replay_registry: ReplayRegistrySlot,
@@ -389,7 +432,9 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
+            definitions: HashMap::new(),
             order: Vec::new(),
+            workspace_manager: None,
             recording: Arc::new(RecordingSession::new()),
             replay_registry: Arc::new(std::sync::Mutex::new(std::sync::Weak::new())),
             session_end_hooks: Vec::new(),
@@ -399,8 +444,13 @@ impl ToolRegistry {
     }
 
     pub fn register(&mut self, tool: Box<dyn Tool>) {
-        let name = tool.def().name.clone();
+        let mut definition = tool.def().clone();
+        if workspace_targeted(&definition.name) {
+            add_workspace_target_schema(&mut definition.input_schema);
+        }
+        let name = definition.name.clone();
         self.order.push(name.clone());
+        self.definitions.insert(name.clone(), definition);
         self.tools.insert(name, tool);
     }
 
@@ -421,6 +471,16 @@ impl ToolRegistry {
     pub fn retain_runtime_cleanup(&mut self, cleanup: impl FnOnce() + Send + Sync + 'static) {
         self.runtime_cleanups
             .push(RuntimeCleanup(Some(Box::new(cleanup))));
+    }
+
+    pub(crate) fn set_workspace_manager(
+        &mut self,
+        manager: Arc<crate::workspace::WorkspaceManager>,
+    ) {
+        assert!(
+            self.workspace_manager.replace(manager).is_none(),
+            "a tool registry can own only one workspace manager"
+        );
     }
 
     /// Register the four platform-independent recording/replay tools.
@@ -469,8 +529,8 @@ impl ToolRegistry {
         let list: Vec<Value> = self
             .order
             .iter()
-            .filter_map(|n| self.tools.get(n))
-            .map(|t| t.def().to_list_entry())
+            .filter_map(|n| self.definitions.get(n))
+            .map(ToolDef::to_list_entry)
             .collect();
         // `capability_version` is the contract version for the
         // capability tokens claimed by each tool entry. Bumped on
@@ -498,12 +558,12 @@ impl ToolRegistry {
     pub fn iter_defs(&self) -> impl Iterator<Item = (&str, &ToolDef)> {
         self.order
             .iter()
-            .filter_map(move |n| self.tools.get(n).map(|t| (n.as_str(), t.def())))
+            .filter_map(move |n| self.definitions.get(n).map(|def| (n.as_str(), def)))
     }
 
     /// Get a tool's ToolDef by name, or None if unknown.
     pub fn get_def(&self, name: &str) -> Option<&ToolDef> {
-        self.tools.get(name).map(|t| t.def())
+        self.definitions.get(name)
     }
 
     /// List all tool names in registration order.
@@ -579,6 +639,23 @@ impl ToolRegistry {
     async fn invoke_authorized(
         &self,
         name: &str,
+        args: Value,
+        context: &crate::session_authorization::EffectiveAuthorizationContext,
+    ) -> ToolResult {
+        if let Some(manager) = self.workspace_manager.clone() {
+            crate::workspace::with_manager(
+                manager,
+                self.invoke_scoped(name, args, context),
+            )
+            .await
+        } else {
+            self.invoke_scoped(name, args, context).await
+        }
+    }
+
+    async fn invoke_scoped(
+        &self,
+        name: &str,
         mut args: Value,
         context: &crate::session_authorization::EffectiveAuthorizationContext,
     ) -> ToolResult {
@@ -598,6 +675,10 @@ impl ToolRegistry {
         let Some(tool) = self.tools.get(resolved_name) else {
             return ToolResult::error(format!("Unknown tool: {name}"));
         };
+        let definition = self
+            .definitions
+            .get(resolved_name)
+            .expect("registered tool definition");
 
         // This registry is the canonical native dispatch boundary shared by
         // the same-process SDK and every transport adapter. Authorization must
@@ -630,15 +711,25 @@ impl ToolRegistry {
             crate::session::touch_session(session);
         }
 
-        if let Err(error) = crate::workspace::validate_operation_target(resolved_name, &args).await
+        let _workspace_lease = match crate::workspace::validate_operation_target(
+            self.workspace_manager.as_ref(),
+            workspace_targeted(resolved_name),
+            resolved_name,
+            &mut args,
+        )
+        .await
         {
-            let mut result = ToolResult::error(error.to_string()).with_structured(serde_json::json!({
-                "code": error.code(),
-                "workspace_id": crate::workspace::resolve_workspace_id(&args).ok().flatten(),
-            }));
-            restore_public_runtime_result(&mut result, &runtime_prefix);
-            return result;
-        }
+            Ok(lease) => lease,
+            Err(error) => {
+                let mut result = ToolResult::error(error.to_string()).with_structured(serde_json::json!({
+                    "code": error.code(),
+                    "workspace_id": self.workspace_manager.as_ref()
+                        .and_then(|manager| manager.resolve_workspace_id(&args).ok().flatten()),
+                }));
+                restore_public_runtime_result(&mut result, &runtime_prefix);
+                return result;
+            }
+        };
 
         // Reject modality violations before reserving a recording turn. A
         // rejected action has no before/after evidence and must not leave a
@@ -656,7 +747,7 @@ impl ToolRegistry {
 
         // Reserve and capture the turn before dispatch so recorded evidence
         // shows the application immediately before the action changed it.
-        let should_record = !tool.def().read_only
+        let should_record = !definition.read_only
             && !matches!(
                 resolved_name,
                 "start_recording" | "stop_recording" | "get_recording_state" | "replay_trajectory"
@@ -688,7 +779,14 @@ impl ToolRegistry {
             })
             .flatten();
 
-        let mut result = tool.invoke(args.clone()).await;
+        let mut dispatch_args = args.clone();
+        if let Some(object) = dispatch_args.as_object_mut() {
+            object.remove("workspace_ref");
+            if workspace_targeted(resolved_name) {
+                object.remove("workspace_id");
+            }
+        }
+        let mut result = tool.invoke(dispatch_args).await;
         // Coordinate the physical action itself, not post-action evidence
         // capture or result shaping. Keeping the global desktop lock through
         // recording/PiP screenshots would unnecessarily block an unrelated

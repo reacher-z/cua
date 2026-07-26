@@ -41,7 +41,7 @@ pub(crate) enum RuntimeCreateError {
     Unavailable(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct RuntimeOptions {
     pub cursor: CursorConfig,
     /// Whether the importing/embedding host owns macOS permission UX. Such a
@@ -54,6 +54,10 @@ pub(crate) struct RuntimeOptions {
     pub register_host_tools: Option<fn(&mut ToolRegistry)>,
     pub authorization_ceiling: Option<SessionModeCeiling>,
     pub compatibility_authorization: Option<(PermissionMode, Option<Arc<SessionManifest>>)>,
+    /// Constructor-only protected host. This object is never reachable from
+    /// public tool arguments or transport metadata.
+    pub protected_consent_provider:
+        Option<Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 }
 
 impl RuntimeOptions {
@@ -70,6 +74,7 @@ impl RuntimeOptions {
             register_host_tools: None,
             authorization_ceiling: None,
             compatibility_authorization: None,
+            protected_consent_provider: None,
         }
     }
 
@@ -97,7 +102,6 @@ pub(crate) struct RuntimeSession {
     connection: AuthenticatedActionConnection,
     context: Arc<EffectiveAuthorizationContext>,
     public_session: String,
-    transport_session: String,
 }
 
 impl RuntimeSession {
@@ -121,14 +125,6 @@ impl RuntimeSession {
         arguments.insert(
             "session".to_owned(),
             Value::String(self.public_session.clone()),
-        );
-        arguments.insert(
-            "_session_id".to_owned(),
-            Value::String(self.public_session.clone()),
-        );
-        arguments.insert(
-            "_transport_session_id".to_owned(),
-            Value::String(self.transport_session.clone()),
         );
         let result = self
             .runtime
@@ -233,11 +229,43 @@ impl DriverRuntime {
             .await
     }
 
+    pub(crate) async fn invoke_from_trusted_adapter(
+        &self,
+        name: &str,
+        mut args: Value,
+    ) -> Option<CoreToolResult> {
+        let evidence =
+            cua_driver_core::tool::TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
+        self.invoke_with_context_and_evidence(
+            name,
+            args,
+            self.compatibility_context.clone(),
+            evidence,
+        )
+        .await
+    }
+
     async fn invoke_with_context(
         &self,
         name: &str,
         args: Value,
         context: Arc<EffectiveAuthorizationContext>,
+    ) -> Option<CoreToolResult> {
+        self.invoke_with_context_and_evidence(
+            name,
+            args,
+            context,
+            cua_driver_core::tool::TrustedInvocationEvidence::default(),
+        )
+        .await
+    }
+
+    async fn invoke_with_context_and_evidence(
+        &self,
+        name: &str,
+        args: Value,
+        context: Arc<EffectiveAuthorizationContext>,
+        evidence: cua_driver_core::tool::TrustedInvocationEvidence,
     ) -> Option<CoreToolResult> {
         if !self.is_running() {
             return None;
@@ -254,7 +282,10 @@ impl DriverRuntime {
                     .map(|session| context.runtime_session_key(session))
             })
             .flatten();
-        let result = self.registry.invoke_with_context(name, args, context).await;
+        let result = self
+            .registry
+            .invoke_with_context_and_evidence(name, args, context, evidence)
+            .await;
         if let Some(session) = ending_session {
             // `end_session` is a lifecycle boundary: do not report completion
             // until any recording owned by the session has finalized.
@@ -288,7 +319,6 @@ impl DriverRuntime {
             connection,
             context,
             public_session,
-            transport_session,
         }))
     }
 }
@@ -390,7 +420,8 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
     #[cfg(target_os = "macos")]
     let mut registry = {
         configure_macos_runtime();
-        platform_macos::register_tools_with_cursor(
+        platform_macos::register_tools_with_cursor_and_provider(
+            options.protected_consent_provider.clone(),
             options.cursor.clone(),
             options.compatibility_mode,
             options.host_owns_permission_ux,
@@ -401,7 +432,8 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
     #[cfg(target_os = "windows")]
     let mut registry = {
         configure_windows_runtime();
-        platform_windows::register_tools_with_cursor(
+        platform_windows::register_tools_with_cursor_and_provider(
+            options.protected_consent_provider.clone(),
             options.cursor.clone(),
             options.compatibility_mode,
         )
@@ -410,7 +442,8 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
     #[cfg(target_os = "linux")]
     let mut registry = {
         configure_linux_runtime(options.prepare_desktop_environment);
-        platform_linux::register_tools_with_cursor(
+        platform_linux::register_tools_with_cursor_and_provider(
+            options.protected_consent_provider.clone(),
             options.cursor.clone(),
             options.compatibility_mode,
         )
@@ -524,7 +557,43 @@ fn configure_linux_runtime(prepare_desktop_environment: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use cua_driver_core::consent::{
+        ConsentAction, ConsentRequest, IndicatorLease, ProtectedConsentProvider, ProviderDecision,
+    };
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+
+    struct TestProtectedHost;
+
+    #[async_trait]
+    impl ProtectedConsentProvider for TestProtectedHost {
+        fn provider_id(&self) -> &'static str {
+            "test.runtime-protected-host"
+        }
+
+        async fn request_consent(
+            &self,
+            request: &ConsentRequest,
+        ) -> Result<ProviderDecision, String> {
+            Ok(ProviderDecision {
+                action: ConsentAction::Accept,
+                request_digest: request.request_digest.clone(),
+            })
+        }
+
+        async fn activate_indicator(
+            &self,
+            request: &ConsentRequest,
+        ) -> Result<IndicatorLease, String> {
+            Ok(IndicatorLease::new(
+                format!("test-indicator-{}", request.generation),
+                Arc::new(AtomicBool::new(false)),
+            ))
+        }
+
+        async fn deactivate_indicator(&self, _indicator_id: &str) {}
+    }
 
     fn standard_options() -> RuntimeOptions {
         let ceiling = SessionModeCeiling::for_trusted_sessions(
@@ -534,7 +603,10 @@ mod tests {
             Duration::from_secs(30),
         )
         .unwrap();
-        RuntimeOptions::embedded_with_ceiling(false, ceiling, PermissionMode::Standard, None)
+        let mut options =
+            RuntimeOptions::embedded_with_ceiling(false, ceiling, PermissionMode::Standard, None);
+        options.protected_consent_provider = Some(Arc::new(TestProtectedHost));
+        options
     }
 
     #[tokio::test]

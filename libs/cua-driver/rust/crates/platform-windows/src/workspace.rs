@@ -382,20 +382,33 @@ fn desktop_removal(target: DesktopId, desktops: &[DesktopId]) -> DesktopRemoval 
 /// The default documented mode can only attach. The explicitly-enabled
 /// internal mode can create/remove driver-owned desktops and move arbitrary
 /// application views on supported Windows 11 builds.
-#[derive(Default)]
 pub struct WindowsWorkspaceBackend {
     native: NativeWorkspaceBackend,
+    internal_requested: bool,
+    internal_readiness: Result<(), String>,
     workspaces: Mutex<HashMap<String, WorkspaceDesktop>>,
+}
+
+impl Default for WindowsWorkspaceBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WindowsWorkspaceBackend {
     pub fn new() -> Self {
-        Self::default()
+        let internal_requested =
+            std::env::var_os(WINDOWS_INTERNAL_DESKTOPS_ENV).is_some_and(|value| value == "1");
+        Self {
+            native: NativeWorkspaceBackend::new(),
+            internal_requested,
+            internal_readiness: internal_desktop_readiness(internal_requested),
+            workspaces: Mutex::default(),
+        }
     }
 
-    fn internal_enabled() -> bool {
-        cfg!(target_os = "windows")
-            && std::env::var_os(WINDOWS_INTERNAL_DESKTOPS_ENV).is_some_and(|value| value == "1")
+    fn internal_enabled(&self) -> bool {
+        self.internal_readiness.is_ok()
     }
 
     fn public_capabilities(internal: bool) -> PublicCapabilities {
@@ -502,7 +515,7 @@ impl WorkspaceBackend for WindowsWorkspaceBackend {
     }
 
     fn descriptors(&self) -> Vec<WorkspaceBackendDescriptor> {
-        let internal = Self::internal_enabled();
+        let internal = self.internal_enabled();
         vec![WorkspaceBackendDescriptor {
             kind: WorkspaceKind::NativeSpace,
             available: cfg!(target_os = "windows"),
@@ -513,7 +526,8 @@ impl WorkspaceBackend for WindowsWorkspaceBackend {
                     .into()
             } else {
                 format!(
-                    "Documented attach-only mode. Set {WINDOWS_INTERNAL_DESKTOPS_ENV}=1 at trusted daemon startup to opt into Windows 11 24H2+ desktop creation and cross-process moves."
+                    "Documented attach-only mode. {}",
+                    self.internal_readiness.as_ref().unwrap_err()
                 )
             }),
         }]
@@ -532,7 +546,18 @@ impl WorkspaceBackend for WindowsWorkspaceBackend {
                 "Windows currently implements native_space workspaces".into(),
             ));
         }
-        let internal = Self::internal_enabled();
+        let internal = self.internal_enabled();
+        if !internal
+            && self.internal_requested
+            && request
+                .native_id
+                .as_deref()
+                .is_none_or(|value| value.eq_ignore_ascii_case("current"))
+        {
+            return Err(PublicError::Unavailable(
+                self.internal_readiness.as_ref().unwrap_err().clone(),
+            ));
+        }
         let desktop = if internal {
             #[cfg(target_os = "windows")]
             {
@@ -745,6 +770,84 @@ impl WorkspaceBackend for WindowsWorkspaceBackend {
     }
 }
 
+fn supports_internal_desktops(build: u32, revision: u32) -> bool {
+    build > 26100 || build == 26100 && revision >= 2605
+}
+
+fn internal_desktop_readiness(requested: bool) -> Result<(), String> {
+    if !requested {
+        return Err(format!(
+            "Set {WINDOWS_INTERNAL_DESKTOPS_ENV}=1 at trusted daemon startup to opt into Windows 11 24H2+ desktop creation and cross-process moves."
+        ));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Windows internal desktops are unavailable on this platform.".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (build, revision) = windows_build_revision()?;
+        if !supports_internal_desktops(build, revision) {
+            return Err(format!(
+                "Windows internal desktops require build 26100.2605 or newer; detected {build}.{revision}."
+            ));
+        }
+        winvd::get_desktops()
+            .map(|_| ())
+            .map_err(|error| format!("Windows internal desktop API probe failed: {error:?}"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_build_revision() -> Result<(u32, u32), String> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
+
+    let mut build = [0u16; 16];
+    let mut build_bytes = std::mem::size_of_val(&build) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(build.as_mut_ptr().cast()),
+            Some(&mut build_bytes),
+        )
+    };
+    if status.0 != 0 {
+        return Err(format!("could not query Windows build number: {status:?}"));
+    }
+    let build = String::from_utf16_lossy(
+        &build[..build.iter().position(|c| *c == 0).unwrap_or(build.len())],
+    )
+    .parse()
+    .map_err(|error| format!("invalid Windows build number: {error}"))?;
+
+    let mut revision = 0u32;
+    let mut revision_bytes = std::mem::size_of_val(&revision) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            w!("UBR"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut revision as *mut u32).cast()),
+            Some(&mut revision_bytes),
+        )
+    };
+    if status.0 != 0 {
+        return Err(format!(
+            "could not query Windows build revision: {status:?}"
+        ));
+    }
+    Ok((build, revision))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +923,14 @@ mod tests {
         assert!(internal.create);
         assert!(internal.launch);
         assert!(internal.move_existing_window);
+    }
+
+    #[test]
+    fn internal_desktops_require_the_supported_windows_revision() {
+        assert!(!supports_internal_desktops(26000, 9999));
+        assert!(!supports_internal_desktops(26100, 2604));
+        assert!(supports_internal_desktops(26100, 2605));
+        assert!(supports_internal_desktops(26200, 0));
     }
 
     #[tokio::test]

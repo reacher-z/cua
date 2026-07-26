@@ -362,14 +362,10 @@ impl WorkspaceManager {
     }
 
     pub async fn get_state(&self, workspace_id: &str) -> Result<Value, WorkspaceError> {
-        let mut state = self.backend_state(workspace_id).await?;
+        let _lease = self.begin_operation(workspace_id)?;
+        let mut state = self.backend_state_while_leased(workspace_id).await?;
         self.bind_window_references(workspace_id, &mut state)?;
         Ok(state)
-    }
-
-    async fn backend_state(&self, workspace_id: &str) -> Result<Value, WorkspaceError> {
-        let _lease = self.begin_operation(workspace_id)?;
-        self.backend_state_while_leased(workspace_id).await
     }
 
     async fn backend_state_while_leased(
@@ -396,7 +392,12 @@ impl WorkspaceManager {
             .and_then(Value::as_array_mut)
             .ok_or_else(|| WorkspaceError::Backend("workspace state omitted windows".into()))?;
         let mut references = self.window_references.lock().unwrap();
-        references.retain(|_, target| target.workspace_id != workspace_id);
+        let existing: HashMap<_, _> = references
+            .iter()
+            .filter(|(_, target)| target.workspace_id == workspace_id)
+            .map(|(reference, target)| ((target.window_id, target.pid), reference.clone()))
+            .collect();
+        let mut live = HashSet::new();
         for window in windows {
             let Some(object) = window.as_object_mut() else {
                 continue;
@@ -404,17 +405,24 @@ impl WorkspaceManager {
             let Some(window_id) = object.get("window_id").and_then(Value::as_i64) else {
                 continue;
             };
-            let reference = format!("w{}", uuid::Uuid::new_v4().simple());
-            references.insert(
-                reference.clone(),
-                WorkspaceWindowReference {
+            let pid = object.get("pid").and_then(Value::as_i64);
+            let reference = existing
+                .get(&(window_id, pid))
+                .cloned()
+                .unwrap_or_else(|| format!("w{}", uuid::Uuid::new_v4().simple()));
+            live.insert(reference.clone());
+            references
+                .entry(reference.clone())
+                .or_insert_with(|| WorkspaceWindowReference {
                     workspace_id: workspace_id.to_owned(),
                     window_id,
-                    pid: object.get("pid").and_then(Value::as_i64),
-                },
-            );
+                    pid,
+                });
             object.insert("workspace_ref".into(), Value::String(reference));
         }
+        references.retain(|reference, target| {
+            target.workspace_id != workspace_id || live.contains(reference)
+        });
         Ok(())
     }
 
@@ -712,6 +720,9 @@ pub async fn validate_operation_target(
         .is_some_and(|windows| {
             windows.iter().any(|window| {
                 window.get("window_id").and_then(Value::as_i64) == Some(target.window_id)
+                    && target
+                        .pid
+                        .is_none_or(|pid| window.get("pid").and_then(Value::as_i64) == Some(pid))
             })
         });
     if !belongs {
@@ -956,7 +967,7 @@ impl Tool for GetWorkspaceStateTool {
         GET_STATE_DEF.get_or_init(|| {
             def(
                 "get_workspace_state",
-                "Capture a bounded visual overview and list windows currently belonging to a workspace. Pass each returned workspace_ref to get_window_state and window-targeted input tools; a newer state call makes older refs stale.",
+                "Capture a bounded visual overview and list windows currently belonging to a workspace. Pass each returned workspace_ref to get_window_state and window-targeted input tools. A ref remains stable while the same window and process belong to the workspace.",
                 json!({
                     "type":"object",
                     "properties":{
@@ -1113,10 +1124,20 @@ mod tests {
             .unwrap()
     }
 
-    #[derive(Default)]
     struct FakeBackend {
         live: Mutex<HashSet<String>>,
         closed_pids: Mutex<Vec<Vec<u32>>>,
+        windows: Mutex<Vec<(i64, i64)>>,
+    }
+
+    impl Default for FakeBackend {
+        fn default() -> Self {
+            Self {
+                live: Mutex::default(),
+                closed_pids: Mutex::default(),
+                windows: Mutex::new(vec![(7, 42)]),
+            }
+        }
     }
 
     fn fake_capabilities() -> WorkspaceCapabilities {
@@ -1197,7 +1218,13 @@ mod tests {
             if !self.live.lock().unwrap().contains(workspace_id) {
                 return Err(WorkspaceError::NotFound(workspace_id.to_owned()));
             }
-            Ok(json!({"windows":[{"window_id":7,"pid":42}]}))
+            Ok(json!({"windows":self
+                .windows
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(window_id, pid)| json!({"window_id":window_id,"pid":pid}))
+                .collect::<Vec<_>>() }))
         }
 
         fn configure_command(
@@ -1318,8 +1345,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_refs_are_scoped_exact_and_stale_on_refresh() {
-        let manager = Arc::new(WorkspaceManager::new(Arc::new(FakeBackend::default())));
+    async fn workspace_refs_are_stable_scoped_and_bound_to_live_identity() {
+        let backend = Arc::new(FakeBackend::default());
+        let manager = Arc::new(WorkspaceManager::new(backend.clone()));
         let first = manager
             .create(CreateWorkspaceRequest {
                 kind: WorkspaceKind::NestedCompositor,
@@ -1374,16 +1402,44 @@ mod tests {
             Err(WorkspaceError::ReferenceConflict { .. })
         ));
 
-        manager.get_state(&first.workspace_id).await.unwrap();
-        let mut stale = json!({
-            "workspace_id":first.workspace_id,
+        let refreshed = manager.get_state(&first.workspace_id).await.unwrap();
+        assert_eq!(refreshed["windows"][0]["workspace_ref"], reference);
+
+        backend.windows.lock().unwrap()[0].1 = 43;
+        let mut reused_handle = json!({
+            "workspace_id":first.workspace_id.clone(),
             "workspace_ref":reference,
         });
-        assert!(
-            validate_operation_target(Some(&manager), true, "click", &mut stale)
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            validate_operation_target(Some(&manager), true, "click", &mut reused_handle).await,
+            Err(WorkspaceError::TargetMoved(_))
+        ));
+
+        let replacement = manager.get_state(&first.workspace_id).await.unwrap();
+        let replacement_ref = replacement["windows"][0]["workspace_ref"].as_str().unwrap();
+        assert_ne!(replacement_ref, reference);
+
+        backend.windows.lock().unwrap().clear();
+        let mut disappeared = json!({
+            "workspace_id":first.workspace_id.clone(),
+            "workspace_ref":replacement_ref,
+        });
+        assert!(matches!(
+            validate_operation_target(Some(&manager), true, "click", &mut disappeared).await,
+            Err(WorkspaceError::TargetMoved(_))
+        ));
+
+        assert!(manager
+            .window_references
+            .lock()
+            .unwrap()
+            .contains_key(replacement_ref));
+        manager.close(&first.workspace_id, true).await.unwrap();
+        assert!(!manager
+            .window_references
+            .lock()
+            .unwrap()
+            .contains_key(replacement_ref));
     }
 
     #[tokio::test]

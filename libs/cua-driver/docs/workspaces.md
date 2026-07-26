@@ -21,9 +21,10 @@ authoritative contract for the current platform.
 4. Call `get_workspace_state` with the workspace id or bound session to capture
    a bounded visual overview and discover its native windows. Pass the returned
    `workspace_ref` with the same session or explicit workspace id to
-   `get_window_state` and window-targeted input tools. A later state call
-   invalidates older references. Typed SDKs use their generic tool call for this
-   platform-rich flow; the portable typed action records remain desktop-only.
+   `get_window_state` and window-targeted input tools. The reference remains
+   stable while the same native window and process belong to that workspace.
+   Typed SDKs use their generic tool call for this platform-rich flow; the
+   portable typed action records remain desktop-only.
 5. Use `move_window_to_workspace` only when the workspace advertises
    `move_existing_window: true`. A nested compositor requires relaunch because
    a Wayland client cannot change display-server connections after launch.
@@ -49,6 +50,9 @@ child; it never changes the daemon's environment. Chromium-family launches get
 a workspace-local profile to avoid handing the request to a host single-instance
 process. URL/name fallbacks through `xdg-open` are refused for workspace
 launches because a desktop broker may route them back to the host compositor.
+The daemon resolves its trusted `cua-compositor` executable at startup;
+workspace requests cannot substitute another executable, and discovery reports
+the backend unavailable when that executable is missing or not executable.
 Closing terminates and reaps recorded direct child processes only after their
 `/proc` environment proves they belong to the workspace. This is not cgroup or
 process-tree isolation; descendants may need to exit when the compositor

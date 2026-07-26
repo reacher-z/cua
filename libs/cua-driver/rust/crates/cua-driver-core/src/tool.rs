@@ -267,6 +267,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "create_workspace" => &["workspace.lifecycle.create"],
         "list_workspaces" => &["workspace.state.read"],
         "get_workspace" => &["workspace.state.read"],
+        "get_workspace_state" => &["workspace.state.read"],
         "close_workspace" => &["workspace.lifecycle.close"],
         "move_window_to_workspace" => &["workspace.window.move"],
         "list_apps" => &["app.list"],

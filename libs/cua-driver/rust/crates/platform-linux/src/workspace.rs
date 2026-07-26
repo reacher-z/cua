@@ -6,8 +6,9 @@
 //! workspace.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -471,14 +472,23 @@ impl Drop for NestedCompositorWorkspace {
 }
 
 /// cua-driver adapter that owns one nested compositor per public workspace.
-#[derive(Default)]
 pub struct LinuxWorkspaceBackend {
+    compositor: Option<PathBuf>,
     workspaces: Mutex<HashMap<String, NestedCompositorWorkspace>>,
+}
+
+impl Default for LinuxWorkspaceBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LinuxWorkspaceBackend {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            compositor: resolve_executable(OsStr::new("cua-compositor")),
+            workspaces: Mutex::default(),
+        }
     }
 
     fn public_capabilities(_direct_surface_input: bool) -> WorkspaceCapabilities {
@@ -513,7 +523,7 @@ impl WorkspaceBackend for LinuxWorkspaceBackend {
     fn descriptors(&self) -> Vec<WorkspaceBackendDescriptor> {
         vec![WorkspaceBackendDescriptor {
             kind: WorkspaceKind::NestedCompositor,
-            available: executable_on_path(OsStr::new("cua-compositor")),
+            available: self.compositor.is_some(),
             experimental: true,
             capabilities: Self::public_capabilities(true),
             detail: Some(
@@ -541,12 +551,16 @@ impl WorkspaceBackend for LinuxWorkspaceBackend {
                 "nested_compositor cannot attach to a native_id".into(),
             ));
         }
-        let compositor = request
-            .options
-            .get("compositor")
-            .and_then(|value| value.as_str())
-            .unwrap_or("cua-compositor");
-        let compositor = compositor.to_owned();
+        if request.options.get("compositor").is_some() {
+            return Err(WorkspaceError::Unsupported(
+                "compositor selection is host configuration, not a workspace option".into(),
+            ));
+        }
+        let compositor = self.compositor.clone().ok_or_else(|| {
+            WorkspaceError::Unavailable(
+                "cua-compositor was not executable on PATH at startup".into(),
+            )
+        })?;
         let workspace = tokio::task::spawn_blocking(move || {
             NestedCompositorWorkspace::launch_with_compositor(compositor)
         })
@@ -734,12 +748,26 @@ fn reap_children(pids: &[i32]) {
     }
 }
 
-fn executable_on_path(executable: &OsStr) -> bool {
-    if Path::new(executable).components().count() > 1 {
-        return Path::new(executable).is_file();
+fn resolve_executable(executable: &OsStr) -> Option<PathBuf> {
+    let path = Path::new(executable);
+    let resolve = |candidate: PathBuf| {
+        let metadata = candidate.metadata().ok()?;
+        let path = CString::new(candidate.as_os_str().as_bytes()).ok()?;
+        if !metadata.is_file() || unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
+            return None;
+        }
+        Some(if candidate.is_absolute() {
+            candidate
+        } else {
+            std::env::current_dir().ok()?.join(candidate)
+        })
+    };
+    if path.components().count() > 1 {
+        resolve(path.to_owned())
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .find_map(|directory| resolve(directory.join(path)))
     }
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .any(|directory| directory.join(executable).is_file())
 }
 
 fn default_runtime_root() -> PathBuf {
@@ -910,6 +938,43 @@ mod tests {
         assert_eq!(config.compositor, OsStr::new("cua-compositor"));
         assert_eq!(config.startup_timeout, DEFAULT_STARTUP_TIMEOUT);
         assert_eq!(config.shutdown_timeout, DEFAULT_SHUTDOWN_TIMEOUT);
+    }
+
+    #[test]
+    fn executable_resolution_rejects_non_executable_files() {
+        let directory = create_runtime_dir(&std::env::temp_dir()).unwrap();
+        let path = directory.join("cua-compositor");
+        fs::write(&path, "not executable").unwrap();
+        assert_eq!(resolve_executable(path.as_os_str()), None);
+
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(resolve_executable(path.as_os_str()), Some(path.clone()));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_backend_rejects_caller_selected_compositors() {
+        let backend = LinuxWorkspaceBackend {
+            compositor: None,
+            workspaces: Mutex::default(),
+        };
+        assert!(!backend.descriptors()[0].available);
+        let error = backend
+            .create(
+                "ws_test",
+                &CreateWorkspaceRequest {
+                    kind: WorkspaceKind::NestedCompositor,
+                    name: None,
+                    native_id: None,
+                    options: json!({"compositor":"other-compositor"}),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WorkspaceError::Unsupported(_)));
     }
 
     #[test]

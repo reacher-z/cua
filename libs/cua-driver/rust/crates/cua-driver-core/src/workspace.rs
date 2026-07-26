@@ -776,14 +776,14 @@ pub fn register_tools(
     backend: Arc<dyn WorkspaceBackend>,
 ) -> Arc<WorkspaceManager> {
     let manager = Arc::new(WorkspaceManager::new(backend));
-    let host_namespace = registry.host_namespace().to_owned();
     registry.set_workspace_manager(manager.clone());
     let weak_manager = Arc::downgrade(&manager);
-    crate::session::register_session_end_hook_for_namespace(host_namespace, move |session| {
+    let session_end_hook = crate::session::register_scoped_session_end_hook(move |session| {
         if let Some(manager) = weak_manager.upgrade() {
             manager.clear_session(session);
         }
     });
+    registry.retain_session_end_hook(session_end_hook);
     registry.register(Box::new(ListBackendsTool(manager.clone())));
     registry.register(Box::new(CreateWorkspaceTool(manager.clone())));
     registry.register(Box::new(ListWorkspacesTool(manager.clone())));
@@ -1097,6 +1097,22 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    fn standard_context() -> Arc<crate::session_authorization::EffectiveAuthorizationContext> {
+        use crate::authorization::PermissionMode;
+        use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
+
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Standard],
+            false,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        SessionAuthorizationRegistry::with_ceiling(ceiling)
+            .compatibility_context(PermissionMode::Standard, None)
+            .unwrap()
+    }
+
     #[derive(Default)]
     struct FakeBackend {
         live: Mutex<HashSet<String>>,
@@ -1394,6 +1410,8 @@ mod tests {
     #[tokio::test]
     async fn registries_isolate_same_named_session_lifecycle() {
         let session = format!("shared-host-session-{}", uuid::Uuid::new_v4());
+        let first_context = standard_context();
+        let second_context = standard_context();
         let mut first_registry = ToolRegistry::new();
         let first = register_tools(&mut first_registry, Arc::new(FakeBackend::default()));
         first_registry.register_session_tools();
@@ -1419,22 +1437,37 @@ mod tests {
             .await
             .unwrap();
 
-        for (registry, workspace_id) in [
-            (&first_registry, &first_workspace.workspace_id),
-            (&second_registry, &second_workspace.workspace_id),
+        for (registry, workspace_id, context) in [
+            (
+                &first_registry,
+                &first_workspace.workspace_id,
+                first_context.clone(),
+            ),
+            (
+                &second_registry,
+                &second_workspace.workspace_id,
+                second_context.clone(),
+            ),
         ] {
             let result = registry
-                .invoke(
+                .invoke_with_context(
                     "start_session",
                     json!({"session":session,"workspace_id":workspace_id}),
+                    context,
                 )
                 .await;
             assert_ne!(result.is_error, Some(true));
         }
 
-        assert!(first_registry.fire_session_end(&session).await);
+        assert!(crate::session::fire_session_end(
+            &first_context.runtime_session_key(&session)
+        ));
         let second_state = second_registry
-            .invoke("get_session_state", json!({"session":session}))
+            .invoke_with_context(
+                "get_session_state",
+                json!({"session":session}),
+                second_context,
+            )
             .await;
         assert_ne!(second_state.is_error, Some(true));
         assert_eq!(

@@ -643,11 +643,7 @@ impl ToolRegistry {
         context: &crate::session_authorization::EffectiveAuthorizationContext,
     ) -> ToolResult {
         if let Some(manager) = self.workspace_manager.clone() {
-            crate::workspace::with_manager(
-                manager,
-                self.invoke_scoped(name, args, context),
-            )
-            .await
+            crate::workspace::with_manager(manager, self.invoke_scoped(name, args, context)).await
         } else {
             self.invoke_scoped(name, args, context).await
         }
@@ -721,11 +717,12 @@ impl ToolRegistry {
         {
             Ok(lease) => lease,
             Err(error) => {
-                let mut result = ToolResult::error(error.to_string()).with_structured(serde_json::json!({
-                    "code": error.code(),
-                    "workspace_id": self.workspace_manager.as_ref()
-                        .and_then(|manager| manager.resolve_workspace_id(&args).ok().flatten()),
-                }));
+                let mut result =
+                    ToolResult::error(error.to_string()).with_structured(serde_json::json!({
+                        "code": error.code(),
+                        "workspace_id": self.workspace_manager.as_ref()
+                            .and_then(|manager| manager.resolve_workspace_id(&args).ok().flatten()),
+                    }));
                 restore_public_runtime_result(&mut result, &runtime_prefix);
                 return result;
             }

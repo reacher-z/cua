@@ -12,15 +12,18 @@
 //! Cursor-overlay flags (--cursor-id, --no-overlay, etc.) are consumed by
 //! `CursorConfig::from_args()` and are ignored here.
 
-use cua_driver_core::tool::ToolRegistry;
 use std::process;
 
 /// Which CLI command was requested.
 pub enum Command {
     Mcp {
-        /// Override the daemon Unix socket path used by the proxy
-        /// transport. Defaults to `serve::default_socket_path()`.
+        /// Select an explicit daemon socket/pipe path. Without one, Windows
+        /// and Linux own a direct runtime while macOS uses the default app
+        /// daemon to preserve TCC attribution.
         socket: Option<String>,
+        /// Own the runtime in this MCP process. On macOS this is an explicit
+        /// TCC-attribution choice; it is mutually exclusive with `--socket`.
+        direct: bool,
         /// `--claude-code-computer-use-compat`: register the compat
         /// `screenshot` tool (window-scoped, JPEG @ 85%, pid + window_id
         /// both required) instead of the full-featured one. Used when
@@ -491,16 +494,18 @@ pub fn parse_command() -> Command {
         println!("                                      Revocation is deny-only and never needs a token.");
         println!();
         println!("mcp options:");
-        println!("  --embedded              Connect to a daemon spawned by the host app (also:");
-        println!("                          CUA_DRIVER_EMBEDDED=1). Embedded hosts must start");
-        println!("                          `cua-driver serve --embedded` before the MCP proxy.");
+        println!("  --direct                Own the runtime in this MCP process. On macOS this");
+        println!("                          deliberately attributes TCC to the invoking host.");
+        println!("                          Mutually exclusive with --socket.");
+        println!("  --embedded              Declare embedding-host mode (also:");
+        println!("                          CUA_DRIVER_EMBEDDED=1). Without --direct, the host");
+        println!("                          must start `cua-driver serve --embedded` and pass");
+        println!("                          its private endpoint with --socket.");
         println!("                          See Skills/cua-driver/EMBEDDING.md.");
         println!(
             "  --host-bundle-id <id>   Advisory host bundle id label for check_permissions output."
         );
-        println!(
-            "  --socket <path>         Override the required daemon socket used by the proxy."
-        );
+        println!("  --socket <path>         Select an explicit daemon socket/pipe endpoint.");
         println!("  --claude-code-computer-use-compat");
         println!("                          Select the Claude Code computer-use compat surface.");
         println!(
@@ -647,11 +652,13 @@ pub fn parse_command() -> Command {
             }
             Command::Mcp {
                 socket: socket.clone(),
+                direct: args.iter().any(|a| a == "--direct"),
                 claude_code_compat,
             }
         }
         Some("mcp") => Command::Mcp {
             socket: socket.clone(),
+            direct: args.iter().any(|a| a == "--direct"),
             claude_code_compat,
         },
         Some("list-tools") => Command::ListTools,
@@ -1013,13 +1020,25 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 /// Print all tools in the registry, one per line: `name: first sentence`.
-pub fn run_list_tools(registry: &ToolRegistry) {
+pub fn run_list_tools(tools_list: &serde_json::Value) {
     // Sort alphabetically by name to match Swift's
     // `ListToolsCommand.run()` `tools.sorted(by: { $0.name < $1.name })`.
-    let mut entries: Vec<(&str, &cua_driver_core::tool::ToolDef)> = registry.iter_defs().collect();
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    for (name, def) in entries {
-        let summary = first_sentence(&def.description);
+    let mut entries = tools_list
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|tool| tool.get("name").and_then(serde_json::Value::as_str));
+    for tool in entries {
+        let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let description = tool
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let summary = first_sentence(description);
         if summary.is_empty() {
             println!("{name}");
         } else {
@@ -1030,31 +1049,50 @@ pub fn run_list_tools(registry: &ToolRegistry) {
 
 /// Print a tool's full description and JSON input schema.
 /// Exits 64 (EX_USAGE) if the tool is unknown.
-pub fn run_describe(registry: &ToolRegistry, name: &str) {
-    match registry.get_def(name) {
+pub fn run_describe(tools_list: &serde_json::Value, name: &str) {
+    let tools = tools_list
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    match tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(name))
+    {
         None => {
             eprintln!("Unknown tool: {name}");
             eprintln!("Available tools:");
             // Sort alphabetically to match Swift's `printUnknownTool`
             // (`registry.allTools.map(\.name).sorted()`).
-            let mut names: Vec<&str> = registry.tool_names().collect();
+            let mut names = tools
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>();
             names.sort();
             for n in names {
                 eprintln!("  {n}");
             }
             process::exit(64);
         }
-        Some(def) => {
-            print!("name: {}\n", def.name);
-            if !def.description.is_empty() {
-                print!("\ndescription:\n{}", def.description);
-                if !def.description.ends_with('\n') {
+        Some(tool) => {
+            let description = tool
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            println!("name: {name}");
+            if !description.is_empty() {
+                print!("\ndescription:\n{description}");
+                if !description.ends_with('\n') {
                     println!();
                 }
             }
             print!("\ninput_schema:\n");
-            let pretty = serde_json::to_string_pretty(&def.input_schema)
-                .unwrap_or_else(|_| def.input_schema.to_string());
+            let input_schema = tool
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "object"}));
+            let pretty = serde_json::to_string_pretty(&input_schema)
+                .unwrap_or_else(|_| input_schema.to_string());
             println!("{pretty}");
         }
     }
@@ -1223,27 +1261,10 @@ where
     F: FnOnce(McpDaemonStartup, bool),
 {
     let mut on_startup = Some(on_startup);
-    // Windows: prefer the uiAccess'd worker pipe over the regular daemon pipe
-    // when both are running, so MCP tool calls land in a process that can
-    // bypass UIPI for UWP apps. The protocol on both pipes is identical so
-    // the proxy doesn't need to know which one it's talking to. See #1602.
-    let socket_path = if let Some(s) = socket {
-        s
-    } else {
-        #[cfg(target_os = "windows")]
-        {
-            let uia = crate::serve::default_uia_pipe_path();
-            if crate::serve::is_daemon_listening(&uia) {
-                uia
-            } else {
-                crate::serve::default_socket_path()
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            crate::serve::default_socket_path()
-        }
-    };
+    // The UIAccess helper is a daemon-internal privilege boundary. Public MCP
+    // clients always enter through the canonical service authorization path;
+    // they must never select the helper merely because its pipe exists.
+    let socket_path = socket.unwrap_or_else(crate::serve::default_socket_path);
 
     let already_running = crate::serve::is_daemon_listening(&socket_path);
     let mut daemon = McpDaemonStartup::AlreadyRunning;
@@ -1370,11 +1391,12 @@ pub fn build_manifest() -> serde_json::Value {
         // consumer can render uniformly.
         "subcommands": [
             { "name": "mcp",
-              "description": "Run the MCP stdio proxy backed by the required Cua Driver daemon (the default invocation).",
+              "description": "Run the MCP stdio server: direct runtime on Windows/Linux, app-daemon proxy on macOS, or explicit service with --socket.",
               "args": [
-                  { "name": "--socket", "type": "string", "description": "Override the required daemon socket path." },
+                  { "name": "--socket", "type": "string", "description": "Select an explicit daemon socket or named-pipe endpoint." },
+                  { "name": "--direct", "type": "flag", "description": "Own the runtime in the MCP process; on macOS this explicitly accepts host TCC attribution. Mutually exclusive with --socket." },
                   { "name": "--claude-code-computer-use-compat", "type": "flag", "description": "Select the Claude Code computer-use compat tool surface." },
-                  { "name": "--embedded", "type": "flag", "description": "Require a daemon spawned by the embedding host instead of auto-launching the standalone app." },
+                  { "name": "--embedded", "type": "flag", "description": "Declare embedding-host mode. Without --direct, requires the host's private service through --socket instead of auto-launching the standalone app." },
                   { "name": "--host-bundle-id", "type": "string", "description": "Advisory host bundle id label echoed in check_permissions output." }
               ] },
             { "name": "serve",
@@ -1716,41 +1738,78 @@ pub fn run_mcp_config(client: Option<&str>) {
 /// instead of emitted as base64 on stdout.
 ///
 /// `socket` — override the daemon socket path (from --socket flag).
+fn ensure_compatible_daemon(socket_path: &str) -> Result<(), String> {
+    let driver = cua_driver_sdk::CuaDriver::connect(Some(socket_path.to_owned()))
+        .map_err(|error| error.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("create compatibility runtime: {error}"))?;
+    runtime
+        .block_on(driver.metadata())
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn require_compatible_daemon(socket_path: &str) {
+    if let Err(error) = ensure_compatible_daemon(socket_path) {
+        eprintln!("Cua Driver daemon on {socket_path} is incompatible: {error}");
+        process::exit(1);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod daemon_compatibility_tests {
+    use super::ensure_compatible_daemon;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn incompatible_daemon_is_refused_before_a_cli_action_can_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("driver.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut request_line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request_line)
+                .unwrap();
+            let request: serde_json::Value = serde_json::from_str(&request_line).unwrap();
+            assert_eq!(request["method"], "metadata");
+
+            let mut metadata = cua_driver_core::daemon::current_daemon_metadata();
+            metadata.contract_version = "incompatible-test-contract".into();
+            let mut writer = stream;
+            writeln!(
+                writer,
+                "{}",
+                serde_json::json!({"ok": true, "result": metadata})
+            )
+            .unwrap();
+        });
+
+        let error = ensure_compatible_daemon(socket.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("incompatible daemon"), "{error}");
+        server.join().unwrap();
+    }
+}
+
 pub fn run_call(
     tool: &str,
     json_args: Option<serde_json::Value>,
     screenshot_out_file: Option<String>,
     socket_override: Option<String>,
 ) {
-    // All public tool execution is daemon-backed so policy, session state,
+    // One-shot public calls remain service-backed so policy, session state,
     // AppStateEngine caches, and platform identity have one enforcement point.
-    //
-    // On Windows, prefer the uiAccess-elevated worker (cua-driver-uia.exe) when
-    // present — it runs at UIAccess integrity and bypasses UIPI for UWP apps
-    // like Calculator / modern Notepad / Settings. The regular daemon at
-    // `\\.\pipe\cua-driver` is Medium integrity and gets ERROR_ACCESS_DENIED on
-    // SendInput into AppContainer'd processes. See #1602.
+    // The Windows UIAccess helper is daemon-internal: routing an untrusted CLI
+    // directly to it would bypass this authorization path.
     //
     // When `socket_override` is Some (i.e. caller passed `--socket <path>`),
-    // route directly to that path and skip the platform default + uia worker
-    // search. Used by integration tests to drive a tempfile-socketed daemon.
-    let socket_path = if let Some(s) = socket_override {
-        s
-    } else {
-        #[cfg(target_os = "windows")]
-        {
-            let uia = crate::serve::default_uia_pipe_path();
-            if crate::serve::is_daemon_listening(&uia) {
-                uia
-            } else {
-                crate::serve::default_socket_path()
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            crate::serve::default_socket_path()
-        }
-    };
+    // route directly to that path and skip the platform default. Used by
+    // integration tests to drive a tempfile-socketed daemon.
+    let socket_path = socket_override.unwrap_or_else(crate::serve::default_socket_path);
     if !crate::serve::is_daemon_listening(&socket_path) {
         eprintln!(
             "Cua Driver daemon is not running on {socket_path}.\n\
@@ -1758,6 +1817,7 @@ pub fn run_call(
         );
         process::exit(1);
     }
+    require_compatible_daemon(&socket_path);
 
     {
         let mut args_for_daemon = json_args
@@ -1771,6 +1831,7 @@ pub fn run_call(
             // CLI one-shot is its own ephemeral, anonymous/global session.
             session_id: None,
             observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
+            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
         };
         match crate::serve::send_request(&socket_path, &req) {
             Ok(resp) => {
@@ -1856,7 +1917,6 @@ pub fn run_call(
                             }
                         }
                     }
-                    return;
                 } else {
                     if let Some(err) = resp.error {
                         eprintln!("{err}");
@@ -1899,6 +1959,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
         );
         process::exit(1);
     }
+    require_compatible_daemon(&socket_path);
 
     match subcommand {
         "start" => {
@@ -1934,6 +1995,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                 // nobody, so only an unconditional stop (CLI / manual) reaps it.
                 session_id: None,
                 observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
+                client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
             };
             match crate::serve::send_request(&socket_path, &req) {
                 Ok(resp) if resp.ok => {
@@ -1945,6 +2007,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                         args: Some(serde_json::json!({})),
                         session_id: None,
                         observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
+                        client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
                     };
                     if let Ok(sr) = crate::serve::send_request(&socket_path, &state_req) {
                         if let Some(result) = sr.result {
@@ -1979,6 +2042,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                 args: Some(serde_json::json!({})),
                 session_id: None,
                 observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
+                client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
             };
             match crate::serve::send_request(&socket_path, &req) {
                 Ok(resp) if resp.ok => println!("Recording stopped."),
@@ -2002,6 +2066,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                 args: Some(serde_json::json!({})),
                 session_id: None,
                 observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
+                client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
             };
             match crate::serve::send_request(&socket_path, &req) {
                 Ok(resp) if resp.ok => {
@@ -2059,7 +2124,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
 fn run_recording_render(args: &[String]) {
     // First positional = input dir, second positional = output mp4.
     let positionals: Vec<&String> = args.iter().filter(|s| !s.starts_with("--")).collect();
-    let input_dir = match positionals.get(0) {
+    let input_dir = match positionals.first() {
         Some(s) if !s.is_empty() => std::path::PathBuf::from(s),
         _ => {
             eprintln!(
@@ -2332,6 +2397,7 @@ fn run_permissions_status(json: bool) {
             args: Some(serde_json::json!({ "prompt": false })),
             session_id: None,
             observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
+            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
         };
         crate::serve::send_request(&socket, &req)
             .ok()
@@ -2452,20 +2518,184 @@ fn permission_grant_needs_direct_capture(structured: &serde_json::Value) -> bool
         && !permission_flag(structured, "screen_recording_capturable")
 }
 
-fn permission_check_request(
-    prompt: bool,
-    probe_direct_capture: bool,
-) -> crate::serve::DaemonRequest {
+fn permission_status_request() -> crate::serve::DaemonRequest {
     crate::serve::DaemonRequest {
         method: "call".into(),
         name: Some("check_permissions".into()),
         args: Some(serde_json::json!({
-            "prompt": prompt,
-            "probe_direct_capture": probe_direct_capture,
+            "prompt": false,
+            "probe_direct_capture": false,
         })),
         session_id: None,
         observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
+        client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
     }
+}
+
+/// Handle the private LaunchServices child used by `permissions grant`.
+///
+/// This runs before ordinary CLI wrapping and never opens a daemon socket. The
+/// app bundle asks macOS for the grants under its own responsible-process
+/// identity, and macOS remains the only surface that can approve them.
+#[cfg(target_os = "macos")]
+pub fn run_permissions_host_request_if_requested() -> Option<i32> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().map(String::as_str) != Some(platform_macos::tools::PERMISSIONS_HOST_REQUEST_ARG)
+    {
+        return None;
+    }
+    if !crate::bundle::is_executable_inside_cuadriver_app() {
+        eprintln!("permission host request requires the installed CuaDriver app bundle");
+        return Some(77);
+    }
+    let result_file = args
+        .windows(2)
+        .find(|pair| pair[0] == "--result-file")
+        .map(|pair| pair[1].clone());
+    let Some(result_file) = result_file else {
+        eprintln!("permission host request omitted --result-file");
+        return Some(64);
+    };
+    let result_path = std::path::Path::new(&result_file);
+    let expected_parent = std::fs::canonicalize(std::env::temp_dir()).ok();
+    let actual_parent = result_path.parent().and_then(|parent| {
+        std::fs::canonicalize(parent)
+            .ok()
+            .or_else(|| Some(parent.to_path_buf()))
+    });
+    let valid_name = result_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("cua-driver-permissions-") && name.ends_with(".json"));
+    if !valid_name || expected_parent != actual_parent {
+        eprintln!("permission host result path is outside the private temporary-file namespace");
+        return Some(64);
+    }
+    let probe_direct_capture = args.iter().any(|arg| arg == "--probe-direct-capture");
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("permission host runtime failed: {error}");
+            return Some(70);
+        }
+    };
+    let result = runtime.block_on(
+        platform_macos::tools::request_permissions_from_launchservices_host(probe_direct_capture),
+    );
+    let payload = match serde_json::to_vec(&result) {
+        Ok(payload) => payload,
+        Err(error) => {
+            eprintln!("permission host result serialization failed: {error}");
+            return Some(70);
+        }
+    };
+    let write_result = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(result_path)
+        .and_then(|mut file| {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(&payload)
+        });
+    match write_result {
+        Ok(()) => Some(0),
+        Err(error) => {
+            eprintln!("permission host result write failed: {error}");
+            Some(74)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn request_permissions_via_launchservices(
+    probe_direct_capture: bool,
+) -> Result<serde_json::Value, String> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::process::{Command as ProcessCommand, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("system clock unavailable: {error}"))?
+        .as_nanos();
+    let result_file = std::env::temp_dir().join(format!(
+        "cua-driver-permissions-{}-{nonce}.json",
+        std::process::id()
+    ));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&result_file)
+        .map_err(|error| format!("create permission result file: {error}"))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("secure permission result file: {error}"))?;
+
+    let app_name = crate::bundle::app_name();
+    let app_path = crate::bundle::app_bundle_path();
+    let mut args = vec![
+        "-n".to_owned(),
+        "-W".to_owned(),
+        "-g".to_owned(),
+        app_path.to_owned(),
+        "--args".to_owned(),
+        platform_macos::tools::PERMISSIONS_HOST_REQUEST_ARG.to_owned(),
+        "--result-file".to_owned(),
+        result_file.to_string_lossy().into_owned(),
+    ];
+    if probe_direct_capture {
+        args.push("--probe-direct-capture".to_owned());
+    }
+    let mut child = ProcessCommand::new("/usr/bin/open")
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("launch {app_name} permission host: {error}"))?;
+    let status = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!(
+                        "{app_name} permission host timed out after 180 seconds"
+                    ));
+                }
+                Err(error) => break Err(format!("wait for {app_name} permission host: {error}")),
+            }
+        }
+    };
+    let payload = status.and_then(|status| {
+        if !status.success() {
+            return Err(format!(
+                "{app_name} permission host exited with {:?}",
+                status.code()
+            ));
+        }
+        std::fs::read(&result_file).map_err(|error| format!("read permission host result: {error}"))
+    });
+    let _ = std::fs::remove_file(&result_file);
+    let payload = payload?;
+    let result: serde_json::Value = serde_json::from_slice(&payload)
+        .map_err(|error| format!("parse permission host result: {error}"))?;
+    result
+        .get("structuredContent")
+        .cloned()
+        .ok_or_else(|| "permission host returned no structured status".to_owned())
 }
 
 /// Launch CuaDriver via LaunchServices so the permission prompt attributes to
@@ -2515,22 +2745,19 @@ fn run_permissions_grant() {
         // and only a fresh process image sees a later grant. During each
         // restart the socket briefly disappears, so tolerate transient
         // connection failures rather than bailing on the first one.
-        let req = permission_check_request(false, false);
-        // A daemon that is already inside the permission gate may be a
-        // prompt-suppressed re-exec. Merely polling it cannot register a
-        // missing Screen Recording row. Re-raise the two required TCC requests
-        // through the daemon identity, but deliberately defer Tahoe's separate
-        // direct-capture probe until after the explanation below.
-        let prompt_req = permission_check_request(true, false);
+        let req = permission_status_request();
+        // A dedicated LaunchServices child requests the grants under the
+        // CuaDriver app identity. No prompt-capable method exists on the
+        // agent-reachable daemon socket.
+        let staged_status = request_permissions_via_launchservices(false).ok();
         let poll_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-        let mut ax = false;
-        let mut sr = false;
-        let mut required_prompts_requested = !daemon_already_running;
+        let mut ax = staged_status
+            .as_ref()
+            .is_some_and(|status| permission_flag(status, "accessibility"));
+        let mut sr = staged_status
+            .as_ref()
+            .is_some_and(|status| permission_flag(status, "screen_recording"));
         loop {
-            if !required_prompts_requested {
-                required_prompts_requested = crate::serve::send_request(&socket, &prompt_req)
-                    .is_ok_and(|response| response.ok);
-            }
             if let Some(structured) = crate::serve::send_request(&socket, &req)
                 .ok()
                 .filter(|r| r.ok)
@@ -2581,32 +2808,15 @@ fn run_permissions_grant() {
         );
         println!("Choose Allow to request and verify direct capture now…");
 
-        let direct_req = permission_check_request(true, true);
-        let direct_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-        let mut direct_status = None;
-        loop {
-            if let Some(structured) = crate::serve::send_request(&socket, &direct_req)
-                .ok()
-                .filter(|r| r.ok)
-                .and_then(|r| r.result)
-                .and_then(|res| res.get("structuredContent").cloned())
-            {
-                direct_status = Some(structured.clone());
-                if permission_grant_is_ready(&structured) {
-                    println!(
-                        "\n✅ {app_name} has Accessibility, Screen Recording, and direct capture access. You're set."
-                    );
-                    return;
-                }
-                // The explicit probe returned a real negative result (the
-                // user denied the consent or ScreenCaptureKit failed). Do not
-                // hammer the user with the same system dialog in a poll loop.
-                break;
-            }
-            if std::time::Instant::now() >= direct_deadline {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(2));
+        let direct_status = request_permissions_via_launchservices(true).ok();
+        if direct_status
+            .as_ref()
+            .is_some_and(permission_grant_is_ready)
+        {
+            println!(
+                "\n✅ {app_name} has Accessibility, Screen Recording, and direct capture access. You're set."
+            );
+            return;
         }
 
         eprintln!("\n❌ {app_name} still cannot use direct ScreenCaptureKit capture.");
@@ -2705,16 +2915,17 @@ fn cli_docs_json() -> serde_json::Value {
         "commands": [
             {
                 "name": "mcp",
-                "abstract": "Run the daemon-backed stdio MCP proxy.",
-                "discussion": "Every MCP tool call is forwarded to a Cua Driver daemon. On macOS the proxy can auto-launch CuaDriver.app; on Windows and Linux the daemon must already be running.",
+                "abstract": "Run the stdio MCP server.",
+                "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint.",
                 "arguments": no_args,
                 "options": [
-                    {"name":"socket","short_name":null,"help":"Override the required daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true},
+                    {"name":"socket","short_name":null,"help":"Select an explicit daemon socket or named-pipe endpoint.","type":"String","default_value":null,"is_optional":true},
                     {"name":"host-bundle-id","short_name":null,"help":"Advisory host bundle id label echoed in check_permissions output (embedded mode).","type":"String","default_value":null,"is_optional":true}
                 ],
                 "flags": [
+                    {"name":"direct","short_name":null,"help":"Own the runtime in this MCP process; mutually exclusive with --socket.","default_value":false},
                     {"name":"claude-code-computer-use-compat","short_name":null,"help":"Expose the Claude Code computer-use compatibility screenshot surface.","default_value":false},
-                    {"name":"embedded","short_name":null,"help":"Require a daemon spawned by the embedding host instead of auto-launching the standalone app.","default_value":false}
+                    {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },
@@ -2982,20 +3193,24 @@ fn cli_docs_json() -> serde_json::Value {
 /// - `"mcp"` — only MCP tool docs (`{version, tools: [...]}`)
 /// - `"cli"` — CLI docs
 /// - `"all"` — `{cli, mcp}` matching Swift `CombinedDocs`
-pub fn run_dump_docs_with_type(registry: &ToolRegistry, pretty: bool, doc_type: &str) {
+pub fn run_dump_docs_with_type(tools_list: &serde_json::Value, pretty: bool, doc_type: &str) {
     // Each MCP tool: `{name, description, input_schema}` (Swift's MCPToolDoc
     // shape — Rust adds read_only/destructive/idempotent as intentional
     // extras).
-    let tools: Vec<serde_json::Value> = registry
-        .iter_defs()
-        .map(|(_, def)| {
+    let tools: Vec<serde_json::Value> = tools_list
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            let annotations = tool.get("annotations").unwrap_or(&serde_json::Value::Null);
             serde_json::json!({
-                "name":         def.name,
-                "description":  def.description,
-                "input_schema": def.input_schema,
-                "read_only":    def.read_only,
-                "destructive":  def.destructive,
-                "idempotent":   def.idempotent,
+                "name":         tool.get("name").cloned().unwrap_or(serde_json::Value::Null),
+                "description":  tool.get("description").cloned().unwrap_or(serde_json::Value::String(String::new())),
+                "input_schema": tool.get("inputSchema").cloned().unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                "read_only":    annotations.get("readOnlyHint").cloned().unwrap_or(serde_json::Value::Bool(false)),
+                "destructive":  annotations.get("destructiveHint").cloned().unwrap_or(serde_json::Value::Bool(false)),
+                "idempotent":   annotations.get("idempotentHint").cloned().unwrap_or(serde_json::Value::Bool(false)),
             })
         })
         .collect();
@@ -3107,6 +3322,7 @@ fn diagnose_tcc_section() -> String {
             args: Some(serde_json::json!({ "prompt": false })),
             session_id: None,
             observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
+            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
         })
         .and_then(|request| crate::serve::send_request(&socket, &request).ok())
         .filter(|response| response.ok)
@@ -3289,6 +3505,7 @@ pub fn run_config_cmd(
         );
         process::exit(1);
     }
+    require_compatible_daemon(&socket_path);
 
     let call = |tool: &str, args: serde_json::Value| -> serde_json::Value {
         let req = crate::serve::DaemonRequest {
@@ -3297,6 +3514,7 @@ pub fn run_config_cmd(
             args: Some(args),
             session_id: None,
             observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
+            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
         };
         let response = crate::serve::send_request(&socket_path, &req).unwrap_or_else(|error| {
             eprintln!("Cua Driver daemon request on {socket_path} failed: {error}");
@@ -3352,9 +3570,8 @@ pub fn run_config_cmd(
             let config = get_config();
             // Support dotted key paths like "agent_cursor.enabled".
             let v = if key.contains('.') {
-                let mut parts = key.splitn(2, '.');
-                let parent = parts.next().unwrap();
-                let child = parts.next().unwrap();
+                let (parent, child) = key.split_once('.').unwrap();
+
                 config
                     .get(parent)
                     .and_then(|object| object.get(child))
@@ -3679,20 +3896,15 @@ mod tests {
     }
 
     #[test]
-    fn permission_grant_stages_required_prompts_before_direct_capture() {
-        let staged = permission_check_request(true, false);
-        let staged_args = staged.args.expect("staged request args");
-        assert_eq!(staged_args.get("prompt"), Some(&serde_json::json!(true)));
+    fn permission_status_request_is_read_only_and_uses_the_public_tool_route() {
+        let status = permission_status_request();
+        assert_eq!(status.method, "call");
+        assert_eq!(status.name.as_deref(), Some("check_permissions"));
+        let args = status.args.expect("status request args");
+        assert_eq!(args.get("prompt"), Some(&serde_json::json!(false)));
         assert_eq!(
-            staged_args.get("probe_direct_capture"),
+            args.get("probe_direct_capture"),
             Some(&serde_json::json!(false))
-        );
-
-        let direct = permission_check_request(true, true);
-        let direct_args = direct.args.expect("direct request args");
-        assert_eq!(
-            direct_args.get("probe_direct_capture"),
-            Some(&serde_json::json!(true))
         );
     }
 
@@ -3802,6 +4014,7 @@ mod tests {
 
     /// Every subcommand entry has the same JSON shape — name + description
     /// + args[] — so consumers can render the catalog uniformly without
+    ///
     /// per-subcommand branching.
     #[test]
     fn manifest_subcommands_have_uniform_shape() {
@@ -3852,7 +4065,7 @@ fn first_sentence(text: &str) -> String {
         return String::new();
     }
     let flat: String = trimmed
-        .splitn(3, "\n\n")
+        .split("\n\n")
         .next()
         .unwrap_or(trimmed)
         .split('\n')

@@ -85,14 +85,14 @@ except FileNotFoundError:
                 )
                 connection = await host.start()
                 driver = CuaDriver.connect(connection.socket_path)
-                metadata = driver.metadata()
+                metadata = await driver.metadata()
                 self.assertTrue(metadata.embedded)
                 self.assertEqual(metadata.pid, connection.pid)
                 self.assertEqual(
                     metadata.host_bundle_id, "com.example.python-embedded"
                 )
                 self.assertEqual(
-                    json.loads(driver.list_tools_json()),
+                    json.loads(await driver.list_tools_json()),
                     {"tools": [{"name": "embedded_fixture"}]},
                 )
                 await host.stop()
@@ -122,30 +122,41 @@ except FileNotFoundError:
             socket_path = str(Path(directory) / "driver.sock")
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             listener.bind(socket_path)
-            listener.listen(1)
+            listener.listen(2)
             captured: list[dict[str, object]] = []
 
             def serve() -> None:
-                connection, _ = listener.accept()
-                with connection:
-                    line = connection.makefile("r", encoding="utf-8").readline()
-                    captured.append(json.loads(line))
-                    response = {
-                        "ok": True,
-                        "result": {
-                            "content": [
-                                {"type": "text", "text": "python ffi"},
-                                {
-                                    "type": "image",
-                                    "mimeType": "image/png",
-                                    "data": "cG5n",
-                                },
-                            ],
-                            "structuredContent": {"verified": True},
-                            "isError": False,
-                        },
-                    }
-                    connection.sendall((json.dumps(response) + "\n").encode())
+                for _ in range(2):
+                    connection, _ = listener.accept()
+                    with connection:
+                        line = connection.makefile("r", encoding="utf-8").readline()
+                        request = json.loads(line)
+                        if request["method"] == "metadata":
+                            result = {
+                                "driver_version": "0.12.6",
+                                "contract_version": "0.2.0",
+                                "tools_list_schema_version": "1",
+                                "capability_version": "1",
+                                "mcp_protocol_version": "2025-06-18",
+                                "pid": os.getpid(),
+                                "embedded": False,
+                            }
+                        else:
+                            captured.append(request)
+                            result = {
+                                "content": [
+                                    {"type": "text", "text": "python ffi"},
+                                    {
+                                        "type": "image",
+                                        "mimeType": "image/png",
+                                        "data": "cG5n",
+                                    },
+                                ],
+                                "structuredContent": {"verified": True},
+                                "isError": False,
+                            }
+                        response = {"ok": True, "result": result}
+                        connection.sendall((json.dumps(response) + "\n").encode())
 
             server = threading.Thread(target=serve)
             server.start()
@@ -167,8 +178,12 @@ except FileNotFoundError:
                 "hotkey",
             }
             self.assertTrue(all(hasattr(driver, name) for name in expected_methods))
-            result = driver.get_desktop_state(
-                GetDesktopStateInput(session="python-run", screenshot_out_file=None)
+            result = asyncio.run(
+                driver.get_desktop_state(
+                    GetDesktopStateInput(
+                        session="python-run", screenshot_out_file=None
+                    )
+                )
             )
             server.join(timeout=5)
             listener.close()
@@ -178,6 +193,23 @@ except FileNotFoundError:
         self.assertTrue(result.verified)
         self.assertEqual(captured[0]["name"], "get_desktop_state")
         self.assertEqual(captured[0]["args"], {"session": "python-run"})
+        self.assertEqual(captured[0]["client_kind"], "python_sdk")
+
+    def test_generated_python_sdk_can_own_the_runtime_in_process(self) -> None:
+        from cua_driver import CuaDriver, DriverExecutionMode
+
+        async def scenario() -> None:
+            driver = CuaDriver.create()
+            self.assertEqual(driver.execution_mode(), DriverExecutionMode.EMBEDDED)
+            self.assertEqual(driver.socket_path(), "")
+            self.assertTrue(driver.is_available())
+            metadata = await driver.metadata()
+            self.assertTrue(metadata.embedded)
+            self.assertEqual(metadata.pid, os.getpid())
+            await driver.shutdown()
+            self.assertFalse(driver.is_available())
+
+        asyncio.run(scenario())
 
 
 if os.environ.get("CUA_DRIVER_REQUIRE_UNIFFI") == "1" and not LIBRARY.exists():

@@ -72,6 +72,7 @@ pub mod recording_tools;
 pub mod recording_zoom;
 pub mod server;
 pub mod session;
+pub mod session_authorization;
 pub mod session_manifest;
 pub mod session_tools;
 pub mod socket_io;
@@ -82,4 +83,5 @@ pub mod tool_schema;
 pub mod video;
 pub mod video_ffmpeg;
 
+pub use cua_driver_contract::{CaptureScope, EscalationReason};
 pub use recording::RecordingSession;
